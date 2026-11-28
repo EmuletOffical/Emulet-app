@@ -1,0 +1,207 @@
+# Emulet APK builder
+# Put this file in your repo at:  .github/workflows/build-apk.yml
+# Then upload your app zip (e.g. emulet-app.zip) to the repo root.
+# Every time a .zip is committed, GitHub builds a signed APK automatically.
+#
+# Where to find the APK after a run:
+#   * Releases page of the repo (direct .apk download)
+#   * Actions tab > the run > Artifacts > Emulet-APK (comes as a zip)
+
+name: Build Emulet APK
+
+on:
+  push:
+    paths:
+      - '*.zip'
+      - '.github/workflows/build-apk.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-apk
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      APP_ID: com.emulet.app
+      APP_NAME: Emulet
+      KS_ALIAS: emulet
+      # Password for the signing key stored in this repo (personal sideloading only).
+      KS_PASS: emulet-sideload-key
+    steps:
+      - name: Check out repo
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Pick the newest zip and unpack it
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          ZIP=""; BEST=0
+          for f in *.zip; do
+            T=$(git log -1 --format=%ct -- "$f" || true)
+            T=${T:-0}
+            if [ "$T" -ge "$BEST" ]; then BEST=$T; ZIP="$f"; fi
+          done
+          if [ -z "$ZIP" ]; then
+            echo "::error::No .zip file found in the repo root. Upload your app zip next to the .github folder."
+            exit 1
+          fi
+          echo "Using zip: $ZIP"
+          rm -rf app_raw www
+          mkdir app_raw
+          unzip -q -o "$ZIP" -d app_raw
+          INDEX=$(find app_raw -name index.html -not -path '*/__MACOSX/*' | head -n1)
+          if [ -z "$INDEX" ]; then
+            echo "::error::No index.html found inside $ZIP"
+            exit 1
+          fi
+          WEB=$(dirname "$INDEX")
+          # Browsers add " (1)", " (2)" ... to repeated downloads. Strip those suffixes.
+          find "$WEB" -type f -print0 | while IFS= read -r -d '' f; do
+            d=$(dirname "$f"); b=$(basename "$f")
+            nb=$(printf '%s' "$b" | sed -E 's/ ?\([0-9]+\)(\.[A-Za-z0-9]+)$/\1/')
+            if [ "$nb" != "$b" ] && [ ! -e "$d/$nb" ]; then
+              mv "$f" "$d/$nb"
+              echo "Renamed: $b -> $nb"
+            fi
+          done
+          mkdir www
+          cp -r "$WEB"/. www/
+          # The Android app bundles its files, so the offline service worker is not needed.
+          rm -f www/sw.js
+          echo "Web files going into the app:"
+          ls -la www
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Create the Android project
+        run: |
+          set -euo pipefail
+          mkdir -p cap
+          cd cap
+          npm init -y > /dev/null
+          npm install --no-audit --no-fund @capacitor/core@7 @capacitor/cli@7 @capacitor/android@7
+          cp -r ../www ./www
+          npx cap telemetry off || true
+          npx cap init "$APP_NAME" "$APP_ID" --web-dir www
+          npx cap add android
+          npx cap sync android
+
+      - name: Set app icon and launch screen
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq imagemagick > /dev/null
+          cd cap
+          CONV=$(command -v magick || command -v convert)
+          RES=android/app/src/main/res
+          if [ ! -f www/icon-512.png ]; then
+            echo "No icon-512.png in the zip - keeping the default icon."
+            exit 0
+          fi
+          FG=www/icon-512-maskable.png
+          [ -f "$FG" ] || FG=www/icon-512.png
+          for spec in "mdpi 48 108" "hdpi 72 162" "xhdpi 96 216" "xxhdpi 144 324" "xxxhdpi 192 432"; do
+            set -- $spec
+            d=$1; s=$2; f=$3
+            mkdir -p "$RES/mipmap-$d"
+            "$CONV" www/icon-512.png -resize ${s}x${s} "$RES/mipmap-$d/ic_launcher.png"
+            "$CONV" www/icon-512.png -resize ${s}x${s} "$RES/mipmap-$d/ic_launcher_round.png"
+            inner=$((f*78/100))
+            "$CONV" "$FG" -resize ${inner}x${inner} -background '#f6f1e3' -gravity center -extent ${f}x${f} "$RES/mipmap-$d/ic_launcher_foreground.png"
+          done
+          mkdir -p "$RES/values" "$RES/mipmap-anydpi-v26"
+          printf '<?xml version="1.0" encoding="utf-8"?>\n<resources>\n    <color name="emulet_icon_bg">#F6F1E3</color>\n</resources>\n' > "$RES/values/emulet_colors.xml"
+          for n in ic_launcher ic_launcher_round; do
+            printf '<?xml version="1.0" encoding="utf-8"?>\n<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">\n    <background android:drawable="@color/emulet_icon_bg"/>\n    <foreground android:drawable="@mipmap/ic_launcher_foreground"/>\n</adaptive-icon>\n' > "$RES/mipmap-anydpi-v26/$n.xml"
+          done
+          "$CONV" -size 2732x2732 xc:'#f6f1e3' \( www/icon-512.png -resize 640x640 \) -gravity center -composite /tmp/splash.png
+          find "$RES" -name 'splash.png' -exec cp /tmp/splash.png {} \;
+          echo "Icon and launch screen updated."
+
+      - name: Set version number
+        run: |
+          set -euo pipefail
+          cd cap/android/app
+          sed -i -E "s/versionCode [0-9]+/versionCode ${GITHUB_RUN_NUMBER}/; s/versionName \"[^\"]*\"/versionName \"1.0.${GITHUB_RUN_NUMBER}\"/" build.gradle
+          grep -nE "versionCode|versionName" build.gradle
+
+      - name: Create the signing key (first run only)
+        run: |
+          set -euo pipefail
+          mkdir -p signing
+          if [ ! -f signing/emulet.keystore ]; then
+            keytool -genkeypair -keystore signing/emulet.keystore -alias "$KS_ALIAS" \
+              -keyalg RSA -keysize 2048 -validity 36500 \
+              -storepass "$KS_PASS" -keypass "$KS_PASS" \
+              -dname "CN=Emulet, O=Emulet, C=US"
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add signing/emulet.keystore
+            git commit -m "Add APK signing key"
+            git push
+            echo "Created a new signing key and saved it in the repo at signing/emulet.keystore"
+          else
+            echo "Using the existing signing key."
+          fi
+
+      - name: Build the APK
+        run: |
+          set -euo pipefail
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+          cd cap/android
+          chmod +x gradlew
+          ./gradlew assembleRelease --no-daemon --stacktrace
+
+      - name: Align and sign the APK
+        run: |
+          set -euo pipefail
+          UNSIGNED=$(find cap/android/app/build/outputs/apk/release -name '*.apk' | head -n1)
+          if [ -z "$UNSIGNED" ]; then
+            echo "::error::Gradle did not produce an APK"
+            exit 1
+          fi
+          BT=$(ls "$ANDROID_HOME/build-tools" | sort -V | tail -n1)
+          TOOLS="$ANDROID_HOME/build-tools/$BT"
+          OUT="out/Emulet-1.0.${GITHUB_RUN_NUMBER}.apk"
+          mkdir -p out
+          "$TOOLS/zipalign" -p -f 4 "$UNSIGNED" out/aligned.apk
+          "$TOOLS/apksigner" sign --ks signing/emulet.keystore --ks-key-alias "$KS_ALIAS" \
+            --ks-pass "pass:$KS_PASS" --key-pass "pass:$KS_PASS" --out "$OUT" out/aligned.apk
+          "$TOOLS/apksigner" verify --print-certs "$OUT"
+          rm -f out/aligned.apk
+          ls -la out
+
+      - name: Upload APK to the run page
+        uses: actions/upload-artifact@v4
+        with:
+          name: Emulet-APK
+          path: out/*.apk
+
+      - name: Publish APK on the Releases page
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}
+          name: Emulet 1.0.${{ github.run_number }}
+          body: Signed Android build of Emulet. Download the .apk below and open it on your phone.
+          files: out/*.apk
